@@ -2,9 +2,12 @@
    A quick way in for BOARD when you're on the go: open it, point, done. Its own Home Screen app, beside BOARD for iPhone.
    Swipe sideways between ways of capturing: SCAN (a document scanner) and VOICE (a voice note). More can be added to the strip.
 
-   Where things go: everything lands in Unsorted on Home, newest first, to be filed on the Mac.
+   Where things go: Unsorted on Home, newest first, unless the chip at the top says another notebook (Home or any of
+   the Top 5 pinned on the Mac). A locked notebook, or one that has gone, gets Home instead.
    How it gets there: the same way BOARD for iPhone does it. The file goes straight into the BOARD folder in Dropbox (assets/),
-   then a card for it is added to home.json. Nothing passes through any other server.
+   then a card for it is added to that notebook's file. Nothing passes through any other server.
+   Each card carries from: 'capture'. On the Mac, BOARD turns a voice note into words by itself as soon as it arrives
+   (app/library.py, tend_captures) and reads a scan's words for Find; the BOARD connector lets Claude read both.
    Offline, or if Dropbox hiccups: what you captured waits on the phone (the queue) and goes up when the connection is back.
 
    The picture work (finding the page, flattening, cleaning, making the PDF) is in scan.js. */
@@ -14,7 +17,7 @@
   // ------------------------------------------------------------------ settings
   const APP_KEY = '44iohoedl3b6t4h'; // the same Dropbox app as BOARD for iPhone
   const ROOT = '/BOARD';
-  const VERSION = 'capture-0.1';
+  const VERSION = 'capture-0.2';
   const REDIRECT_READY = false; // true once this page's address is on the Dropbox app's list of allowed return addresses; until then, sign in with a code
   const MAX_SIDE = 2200;        // a flattened page is at most this many pixels on its long side
   const STILL_FRAMES = 7;       // how many steady looks in a row before it takes the picture by itself
@@ -126,29 +129,38 @@
 
   // ------------------------------------------------------------------ the queue: captured things on their way to BOARD
   // One entry: { id, kind, label, at, hold, files: [{ name, blob }], up: [names already in Dropbox], cards: [the cards to add] }
-  const S = { mode: 'scan', pages: [], filter: store.get('capture.filter') || 'doc', auto: store.get('capture.auto') !== false, format: store.get('capture.format') || 'pdf', queued: 0, state: 'idle', lastError: '' };
+  const HOME_DEST = { id: 'home', title: 'Home' };
+  const S = { dest: store.get('capture.dest') || HOME_DEST, mode: 'scan', pages: [], filter: store.get('capture.filter') || 'doc', auto: store.get('capture.auto') !== false, format: store.get('capture.format') || 'pdf', queued: 0, state: 'idle', lastError: '' };
   const FILTERS = { doc: 'Document', board: 'Whiteboard', photo: 'Original' };
   async function enqueue(entry) {
     entry.id = entry.id || 'q' + rid(); entry.at = entry.at || Date.now(); entry.up = [];
+    entry.dest = entry.dest || S.dest.id; entry.destTitle = entry.destTitle || S.dest.title;
+    for (const c of entry.cards) c.from = 'capture';
     await DB.put(entry.id, entry); S.queued++; paintStatus();
     return entry.id;
   }
-  // put cards at the top of Unsorted on Home. If the Mac (or the phone app) saved Home in the meantime, read it again and retry.
-  async function addToHome(cards) {
+  // put cards at the top of a notebook's Unsorted (Home's unless another was picked). If the Mac (or the phone app)
+  // saved that notebook in the meantime, read it again and retry. Returns where they went.
+  async function addToBoard(bid, cards) {
+    bid = /^[A-Za-z0-9_-]{1,80}$/.test(bid || '') ? bid : 'home';
     for (let attempt = 0; attempt < 5; attempt++) {
-      const { text, rev } = await download(ROOT + '/boards/home.json');
-      const b = JSON.parse(text); if (!b || typeof b.cards !== 'object') throw new Error('Home is not readable');
+      let got;
+      try { got = await download(ROOT + '/boards/' + bid + '.json'); }
+      catch (e) { if (bid !== 'home' && e.status === 409) return addToBoard('home', cards); throw e; } // that notebook is gone: Home
+      const { text, rev } = got;
+      const b = JSON.parse(text); if (!b || typeof b.cards !== 'object') throw new Error((bid === 'home' ? 'Home' : 'That notebook') + ' is not readable');
+      if (bid !== 'home' && b.lock) return addToBoard('home', cards); // a locked notebook is scrambled on disk: it can't take a card in the open
       const have = new Set(Object.keys(b.cards)); const fresh = cards.filter((c) => !have.has(c.id)); // a second try must not add the same card twice
-      if (!fresh.length) return;
+      if (!fresh.length) return bid;
       let tray = Object.values(b.cards).find((c) => c && c.type === 'column' && c.tray === true);
       const now = Date.now();
       if (!tray) { tray = { id: 'c' + rid(), type: 'column', tray: true, title: 'Unsorted', x: 0, y: 0, w: 304, z: 0, m: now }; b.cards[tray.id] = tray; }
       for (const c of Object.values(b.cards)) if (c.col === tray.id) c.ord = (c.ord || 0) + fresh.length; // newest first
       fresh.forEach((c, i) => { b.cards[c.id] = Object.assign({}, c, { col: tray.id, ord: i, x: 0, y: 0, z: 1, m: now, born: c.born || now }); });
-      try { await upload(ROOT + '/boards/home.json', new Blob([JSON.stringify(b, null, 1)], { type: 'application/json' }), rev); return; }
+      try { await upload(ROOT + '/boards/' + bid + '.json', new Blob([JSON.stringify(b, null, 1)], { type: 'application/json' }), rev); return bid; }
       catch (e) { if (!e.conflict) throw e; }
     }
-    throw new Error('Home kept changing');
+    throw new Error('That notebook kept changing');
   }
   let flushing = null;
   function flush() { if (!flushing) flushing = doFlush().finally(() => { flushing = null; }); return flushing; }
@@ -164,7 +176,8 @@
           try { await upload(ROOT + '/assets/' + f.name, f.blob, null); } catch (e) { if (!e.conflict) throw e; } // already there from an earlier try
           q.up.push(f.name); await DB.put(q.id, q);
         }
-        await addToHome(q.cards);
+        const went = await addToBoard(q.dest || 'home', q.cards);
+        if (went !== (q.dest || 'home')) toast((q.label || 'That') + ' went to Unsorted on Home: ' + (q.destTitle || 'the notebook') + ' is locked or gone.', null, null, 5000);
         await DB.del(q.id); S.queued--; S.state = 'sending'; S.sentAt = Date.now(); paintStatus();
       }
       S.state = S.queued ? 'waiting' : 'sent'; S.lastError = '';
@@ -330,7 +343,7 @@
       await enqueue(entry);
       for (const p of S.pages) if (p.url) URL.revokeObjectURL(p.url);
       S.pages = []; closeReview(); paintStack();
-      toast(navigator.onLine === false ? 'Saved. It goes to BOARD when you are back online.' : (pages.length === 1 ? '1 page' : pages.length + ' pages') + ' on the way to Unsorted');
+      toast(navigator.onLine === false ? 'Saved. It goes to BOARD when you are back online.' : (pages.length === 1 ? '1 page' : pages.length + ' pages') + ' on the way to ' + whereText());
       flush();
     } catch (e) { console.warn(e); toast('Could not put those pages together. Try again.'); }
     finally { $('#sendBtn').disabled = false; $('#reviewSend').disabled = false; }
@@ -508,6 +521,42 @@
   $('#filterBtn').addEventListener('click', () => { const k = Object.keys(FILTERS); S.filter = k[(k.indexOf(S.filter) + 1) % k.length]; store.set('capture.filter', S.filter); paintChips(); });
   $('#autoBtn').addEventListener('click', () => { S.auto = !S.auto; store.set('capture.auto', S.auto); look.still = 0; paintChips(); });
 
+  // ------------------------------------------------------------------ where it goes: Home, or one of the Top 5 pinned on the Mac
+  // The pins come from prefs.json and their names from CONTENTS.md (BOARD keeps both beside the boards), so nothing
+  // big is downloaded. Kept on the phone, so the list shows at once and offline; refreshed each time it opens.
+  const whereText = () => 'Unsorted' + (S.dest.id === 'home' ? ' on Home' : ' in ' + S.dest.title);
+  function paintDest() { const b = $('#destBtn'); if (b) { b.textContent = '→ ' + S.dest.title; b.classList.toggle('on', S.dest.id !== 'home'); } }
+  async function loadPins() {
+    const pins = JSON.parse((await download(ROOT + '/prefs.json')).text).pins;
+    const names = {}, locked = new Set();
+    try {
+      for (const ln of (await download(ROOT + '/CONTENTS.md')).text.split('\n')) {
+        const m = /^\s*- (.*?)( \(locked\))? · boards\/([A-Za-z0-9_-]+)\.json$/.exec(ln);
+        if (m) { names[m[3]] = m[1]; if (m[2]) locked.add(m[3]); }
+      }
+    } catch (e) { /* names are a nicety: without the page, a pin shows by its id */ }
+    const list = (Array.isArray(pins) ? pins : []).filter((id) => /^[A-Za-z0-9_-]{1,80}$/.test(id) && id !== 'home' && !locked.has(id) && (!Object.keys(names).length || names[id])).slice(0, 5).map((id) => ({ id, title: names[id] || id }));
+    store.set('capture.pins', list);
+    return list;
+  }
+  function pickDest() {
+    const paint = (body, list, note) => {
+      body.textContent = '';
+      body.append(h('div', 'stitle', 'Send to'), h('div', 'snote', 'It waits in that notebook\'s Unsorted. Pin a notebook on the Mac (the star) to see it here.'));
+      for (const d of [HOME_DEST].concat(list || [])) {
+        const b = btn((d.id === S.dest.id ? '✓ ' : '') + d.title, d.id === S.dest.id ? 'primary' : '', () => { S.dest = { id: d.id, title: d.title }; store.set('capture.dest', S.dest); paintDest(); closeSheet(); toast('Captures go to ' + whereText()); });
+        b.dataset.dest = d.id; body.append(b);
+      }
+      if (note) body.append(h('div', 'snote small', note));
+      body.append(btn('Close', 'quiet', closeSheet));
+    };
+    let bodyRef = null;
+    openSheet((body) => { bodyRef = body; paint(body, store.get('capture.pins'), 'Looking for your pinned notebooks…'); });
+    loadPins().then((list) => { if (bodyRef && bodyRef.isConnected && !sheet.hidden) paint(bodyRef, list); })
+      .catch(() => { if (bodyRef && bodyRef.isConnected && !sheet.hidden) paint(bodyRef, store.get('capture.pins'), 'Could not reach Dropbox just now; this is the list from last time.'); });
+  }
+  $('#destBtn').addEventListener('click', pickDest);
+
   // ------------------------------------------------------------------ panels that slide up
   const sheet = $('#sheet'), sheetBody = $('#sheetBody'), shade = $('#shade');
   function openSheet(build) { sheetBody.textContent = ''; build(sheetBody); sheet.hidden = false; shade.hidden = false; requestAnimationFrame(() => sheet.classList.add('up')); }
@@ -518,7 +567,7 @@
     const a = store.get('board.auth'), waiting = await DB.all();
     openSheet((body) => {
       body.append(h('div', 'stitle', 'BOARD Capture'));
-      body.append(h('div', 'snote', a ? 'Signed in to Dropbox. Everything you capture lands in Unsorted on Home.' : 'Not signed in.'));
+      body.append(h('div', 'snote', a ? 'Signed in to Dropbox. What you capture lands in ' + whereText() + '.' : 'Not signed in.'));
       if (waiting.length) {
         body.append(h('div', 'snote', (waiting.length === 1 ? '1 thing is' : waiting.length + ' things are') + ' waiting to go up' + (S.lastError ? ' (' + S.lastError + ')' : '') + ':'));
         for (const q of waiting) { const row = h('div', 'qrow'); row.append(h('span', '', q.label || q.kind), h('span', '', humanSize(q.files.reduce((n, f) => n + (f.blob ? f.blob.size : 0), 0)))); body.append(row); }
@@ -554,12 +603,12 @@
     const q = new URLSearchParams(location.search);
     if (q.get('code')) { try { await finishSignIn(q.get('code')); } catch (e) { toast(e.message); } history.replaceState(null, '', REDIRECT); }
     if (q.get('error')) history.replaceState(null, '', location.pathname);
-    paintChips(); shape(false); paintMeter();
+    paintChips(); paintDest(); shape(false); paintMeter();
     S.queued = (await DB.all().catch(() => [])).length; paintStatus();
     if (!store.get('board.auth')) { showSignIn(); return; }
     gate.hidden = true; camSync(); flush();
   }
-  window.BOARDCAPTURE = { S, look, cam, rec, DB, flush, shoot, setMode, settle, develop, version: VERSION };
+  window.BOARDCAPTURE = { S, look, cam, rec, DB, flush, shoot, setMode, settle, develop, enqueue, pickDest, loadPins, version: VERSION };
   if ('serviceWorker' in navigator && !mockBase && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
   boot();
 })();

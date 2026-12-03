@@ -106,3 +106,4 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 @keyframes spin { to { transform: rotate(360deg); } }
 #toast { position: fixed; left: 50%; bottom: calc(190px + var(--sab)); transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 12px; max-width: 92vw; padding: 10px 14px; border-radius: 14px; background: rgba(36,39,45,.96); box-shadow: 0 6px 22px rgba(0,0,0,.5); font-size: 14px; font-weight: 600; }
 #toastAct { color: var(--rec); font-weight: 800; padding: 4px 2px; white-space: nowrap; }
+#destBtn { flex-shrink: 0; max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

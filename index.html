@@ -12,12 +12,13 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-180.png">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="capture.css?v=1">
+<link rel="stylesheet" href="capture.css?v=2">
 </head>
 <body>
 <div id="app" data-mode="scan">
   <header id="top">
     <button id="statusBtn" type="button"><span id="dot" data-s="idle"></span><span id="statusText">Ready</span></button>
+    <button id="destBtn" class="chip" type="button">→ Home</button>
     <span class="grow"></span>
     <button id="filterBtn" class="chip scanonly" type="button">Document</button>
     <button id="autoBtn" class="chip scanonly on" type="button">Auto</button>
@@ -69,7 +70,7 @@
 <section id="sheet" hidden><div id="sheetBody"></div></section>
 <div id="gate" hidden></div>
 <div id="toast" hidden><span id="toastText"></span><button id="toastAct" type="button" hidden></button></div>
-<script src="scan.js?v=1"></script>
-<script src="capture.js?v=1"></script>
+<script src="scan.js?v=2"></script>
+<script src="capture.js?v=2"></script>
 </body>
 </html>
